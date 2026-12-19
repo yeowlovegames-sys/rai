@@ -5,7 +5,7 @@ minigames, moderation, community tools, **song identification** (`.scan` / `/sca
 dot-to-image scam alerts and a security scanner (home server), and slash commands that also work from a personal install.
 Python, [discord.py](https://github.com/Rapptz/discord.py) 2.4+, hosted on WispByte.
 
-Current version: **v1.47.0** `social-targets-and-runtime-efficiency`
+Current version: **v1.48.1** `reliability-and-shutdown-care`
 
 **The idea:** anyone can add Rai, but nothing works in a server until the **seed** (the absolute owner) approves it.
 After that, the server runs Rai under its **own** rules. The seed keeps control of the bot itself, the server controls
@@ -61,9 +61,12 @@ python main.py
 ```
 
 On WispByte, set `DISCORD_TOKEN` and other values in the service's environment/Variables panel; Rai reads them
-through `os.environ`. A local `.env` file is optional and is not required in production. Data files
-(`economy_db.json`, `bot_config.json`, the translation cache and staff activity history) are created next to
-`main.py`. `.env`, `cookies.txt` and the data files are listed in `.gitignore`: never commit them.
+through `os.environ`. A local `.env` file is optional and is not required in production. Persistent JSON stores
+(`economy_db.json`, `bot_config.json`, `cooldowns.json`, `name_optout.json`, the translation cache and staff activity
+history) and database backups are kept under `data/`; logs are kept under `logs/`. `.env`, `cookies.txt` and the data
+files are listed in `.gitignore`: never commit them. For a fresh WispByte deployment, upload/preserve `data/` through
+the server's file manager because Git deployments omit it. On startup, legacy root-level stores and backups are moved
+into `data/` when no file with the same name is already there.
 
 Invite the bot with the `bot` and `applications.commands` scopes (`.invite` prints a ready link with the permissions
 Rai needs). Enable the **Server Members** and **Message Content** privileged intents in the Developer Portal.
@@ -142,6 +145,7 @@ ranges and whitelist ids. A changed setting shows ✎ and its default; on/off se
 | `alt_min_age_hours` / `alt_soft_age_hours` / `alt_rejoin_mins` | 168 / 720 / 120 | hard/soft account-age scoring and the rejoin lookback |
 | `contain_dm_notice` | on | DM a contained account recovery steps for password, 2FA and app review |
 | `compromise_join_age_secs` | 3600 | account age (seconds) under this at join always raises the compromised-account flag |
+| `scam_alert_enabled` | on | enable or disable dot-to-image scam alerts |
 | `staff_show_roles` | on | show staff role names in `.staffactivity`; `.staffactivity off` hides names without changing counts or status |
 | `songscan_enabled`, `songscan_cooldown`, `rob_enabled`, `telemetry`, ... | | see `CONFIG_SCHEMA` in `config.py` |
 
@@ -287,10 +291,12 @@ junior, `manage_channels` = senior, `manage_guild` = operator).
 | Economy | `.daily` `.balance` `.pay` `.shop` `.rob` `.leaderboard` `.profile` ... (module `economy`) |
 | Arcade / games | betting console, coinflip, dice, slots (`arcade`); minigames (`games`) |
 | Fun / utility | memes, social, calc, ping, userinfo, serverinfo, timezone, reminders, alarm, polls, `.togif`, `.scan`, `.identify` |
+| Name / nickname | `.name [@user|id] <new name>`; `.name reset [@user|id]`; `.name optout` / `.name optin` |
 | Social actions | `.slap [@user]` `/slap user:<member>` · `.hug [@user]` `/hug user:<member>` · `.pat [@user]` `/pat user:<member>` |
 | Moderation | `.warn` `.mute` `.kick` `.ban` `.clearall` `.lockdown` `.snipe` `.modlog` ... |
 | Raid protection | `.raidstatus` `.raidunlock` `.raid lock\|unlock\|hard lock\|quarantine` `.altwhitelist` |
 | Scam alerts | `.scamoptout` (Trial Mod+; opt out/in of personal pings) |
+| Cooldown rules | `.cooldown` (root): `list`, `modules`, `check <cmd>`, `global\|module\|cmd <name> <time\|off> [user\|channel\|guild]`, `reset`, `bypass on\|off` |
 | Owner (seed / root) | `.config` `.seed` `.cmdswitch` `.bot` `.prefix` `.ver` `.slashsync` `.release` `.estop` `.cosmic*` |
 
 `.help` has the full, per-category list with usage for every command, including a **Server Access** page.
@@ -479,16 +485,26 @@ core/guild_gate.py      PUBLIC SERVERS: foreign_gate(ctx) runtime check, GuildDe
 core/signature.py       the sigil generator (pure)
 core/slash_bridge.py    auto `/command` for every prefix command that has no slash version, personal-install flags
 core/rob_rules.py       pure rules for the member `.rob` (unit tested, no discord import)
+core/nick_rules.py      pure target/name validation for `.name` (unit tested, no discord import)
 core/identify_rules.py  pure parser + matcher for `.identify` (unit tested, no discord import)
 core/raid_rules.py      pure raid surge, account-age, rejoin and alternate-name scoring rules (unit tested)
 core/staff_rules.py     pure promotion ladder, wait times (single days and ranges) and time-span parsing (unit tested)
 core/staff_activity.py  pure staff message store, exact range counts and Green / Yellow / Red thresholds (unit tested)
+core/cooldown_rules.py  pure cooldown rule resolution and persistence rules (unit tested)
+core/governor.py        CPU-load governor for low-priority work
+core/blackbox.py        rotating CPU/memory/runtime log and exit recorder
 tests/                  `python -m unittest discover -s tests`
+tests/test_cooldown_rules.py  unit tests for pure cooldown rule resolution
+tests/test_nick_rules.py      unit tests for pure `.name` target/name helpers
 cogs/guild_access.py    .requestaccess .access .guild .guilds, request buttons, join / leave / sweep
 cogs/showcase.py        .invite .about .sigil
 cogs/raidguard.py       raid lockdown, alternate-account guard, quarantine role and raid commands
 cogs/promotions.py      staff promotion schedule, wait-time lookup and promotion tracking (.promotions .promoinfo .promoset .promoqueue)
 cogs/staffactivity.py   staff message tracker and .staffactivity (data: staff_activity.json)
+cogs/cooldowns.py       live, persistent cooldown rules and .cooldown commands
+cogs/rename.py          `.name` nickname changes and opt-outs (data: name_optout.json)
+cogs/vitals.py          message/lag telemetry for the black-box recorder
+cogs/chancheck.py       root diagnostic for channel permissions
 cogs/*.py               alarm security suggestions moderation economy entertainment
                         minigames admin_controls utilities songscan tools arcade events identify
 ```
@@ -544,20 +560,37 @@ discord.py installed; the access logic lives in `core/guild_access.py` for that 
 end-to-end test: add the bot, run `.requestaccess`, approve it from the DM, then try `.guild`.
 
 ## Changelog (latest)
-**v1.47.1 `readable-controls`**
-- New: `.config` groups settings by topic; `.config <group>` shows one group with descriptions, ranges and list ids.
-- New: `.staffactivity` shows `messages/target`, the last message time and a 🟢 🟡 🔴 count per division; add `active`, `meets` or `inactive` to filter.
-- Improved: on/off settings show ✅ / ❌ and a changed setting shows its default.
-- Improved: staff and permission checks do far less work per member and the staff list builds in small slices, which removes the CPU spikes when a member joined (`_is_staff`, `_staff_members_async`, `_in_db_role_list`).
+**v1.48.1 `reliability-and-shutdown-care`**
+- Improved: shutdowns now unwind cleanly on the first `SIGTERM` or `SIGHUP`, allowing the database to flush; a second signal terminates immediately.
+- Improved: database backups run on startup, skip when the newest backup is less than five hours old, and repeat every six hours.
+- Improved: `HOME_GUILD_ID`, `UPDATE_CHANNEL_ID` and `STAFF_LOG_CHANNEL_ID` can be set through environment variables. Invalid config values fall back to defaults, and unreadable config files are preserved as timestamped backups.
+- Improved: level-role sync pauses for 30 minutes when the bot lacks `Manage Roles`, or for one hour after a member-specific Discord rejection.
+- Improved: invalid translation responses are no longer cached; translation pauses for 60 seconds and the original text is returned.
+- Improved: `.env.example` documents supported environment variables, and cog loading now lives only in `cogs/__init__.py`.
+- Fixed: `.name` JSON loading, opt-out persistence, permission checks, owner lookup, error handling and indentation.
+- Fixed: `.staffactivity` duplicated argument parsing and now uses the cached staff pool.
+- Fixed: vitals lag-task storage and lag calculation, event-loop warning throttling, slow-command timing and global cooldown rule formatting.
+- Fixed: a missing `DISCORD_TOKEN` now exits with status 1 instead of appearing to exit successfully.
+
+**v1.48.0 `large-server-care`**
+- New: `.name [@user|id] <new name>` renames you or another member through the bot; `.name reset [@user|id]` clears a nickname. `.name optout` stops everyone, owner included, from renaming you through the bot, and `.name optin` undoes it. Names are 1-32 characters and slur-filtered, and the audit log shows who asked.
+- New: `.cooldown` sets cooldowns per command, per module or globally (root and above).
+- New: seed setting `scam_alert_enabled` turns the dot-to-image alert off.
+- New: `.config` groups settings by topic; `.config <group>` shows one group with descriptions.
+- New: `.staffactivity` shows `messages/target`, the last message time and a status count per division; add `active`, `meets` or `inactive` to filter.
+- Improved: large-server care. Name lookups no longer scan every member, `.staffactivity` reads a cached staff list, a CPU governor eases off under load, and `logs/blackbox.log` records CPU, memory and every exit.
 
 **v1.47.0 `social-targets-and-runtime-efficiency`**
-- Improved: CPU probe sampling is lighter; staff-member cache entries are kept per guild.
-
-**v1.46.3 `dot-image-scam-alerts`**
+- New: `.config` groups settings by topic; `.config <group>` shows one group with descriptions, ranges and list ids.
+- New: `.staffactivity` shows `messages/target`, the last message time and a 🟢 🟡 🔴 count per division; add `active`, `meets` or `inactive` to filter.
+- New: `.cooldown` sets cooldowns per command, per module or globally, live and kept across restarts (root and above).
 - New: Dot-to-image scam-pattern edits alert only in the configured home-server channel; multiple image attachments are supported.
 - New: Trial Mod+ staff can use `.scamoptout` to opt out of or back into personal pings.
 - Safety: `scam_alert_pings` defaults off, so alerts start without mentioning anyone; Seed can toggle it in `.config`. Alerts never delete messages or punish members.
 - Improved: `.slap`, `.hug` and `.pat` accept optional target members in prefix and slash commands.
+- Improved: CPU probe sampling is lighter; staff-member cache entries are kept per guild.
+- Improved: on/off settings show ✅ / ❌ and a changed setting shows its default.
+- Improved: staff and permission checks do far less work per member and the staff list builds in small slices, which removes the CPU spikes when a member joined (`_is_staff`, `_staff_members_async`, `_in_db_role_list`).
 
 **v1.46.2 `prefix-and-diagnostics`**
 - New: Root `.prefix` accepts any non-empty printable global prefix, including prefixes with spaces. Bot mentions remain an alternative way to invoke commands.
@@ -641,7 +674,7 @@ Older versions: run `.changelog` in Discord, or see `CHANGELOG_HISTORY` in `conf
 
 ## Behaviour notes
 - Startup footprint totals every `.py` file; the estop backup stores a zip of the sources
-  (`backups/estop_bot_<ts>.zip`).
+  (`data/backups/estop_bot_<ts>.zip`).
 - Spam/flood tuning constants live in `config.py`; the spam/flood state dicts live in `database.py`.
 - The bot works fully in the server set by `ALLOWED_GUILD_ID` in `config.py`. Other servers work only after the seed
   approves them (or when listed in `guild_whitelist`); with `PUBLIC_GUILDS=0` the bot leaves every other server.
